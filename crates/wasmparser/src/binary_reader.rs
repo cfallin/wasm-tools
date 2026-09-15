@@ -839,6 +839,18 @@ impl<'a> BinaryReader<'a> {
         }
         let pos = self.original_position();
         let code = self.read_u8()?;
+        if matches!(
+            visitor.current_frame(),
+            Some(FrameKind::MultiLoop {
+                awaiting_label: true,
+                ..
+            })
+        ) {
+            let mut peek = self.clone();
+            if code != 0xfc || peek.read_var_u32()? != 0x18 {
+                bail!(pos, "multiloop header must be followed by label");
+            }
+        }
         Ok(match code {
             0x00 => visitor.visit_unreachable(),
             0x01 => visitor.visit_nop(),
@@ -874,7 +886,13 @@ impl<'a> BinaryReader<'a> {
             0x08 => visitor.visit_throw(self.read_var_u32()?),
             0x09 => visitor.visit_rethrow(self.read_var_u32()?),
             0x0a => visitor.visit_throw_ref(),
-            0x0b => visitor.visit_end(),
+            0x0b => {
+                if matches!(visitor.current_frame(), Some(FrameKind::MultiLoop { remaining, .. }) if remaining != 0)
+                {
+                    bail!(pos, "multiloop has missing labels");
+                }
+                visitor.visit_end()
+            }
             0x0c => visitor.visit_br(self.read_var_u32()?),
             0x0d => visitor.visit_br_if(self.read_var_u32()?),
             0x0e => visitor.visit_br_table(self.read_br_table()?),
@@ -890,6 +908,12 @@ impl<'a> BinaryReader<'a> {
             0x14 => visitor.visit_call_ref(self.read()?),
             0x15 => visitor.visit_return_call_ref(self.read()?),
             0x18 => {
+                #[cfg(feature = "features")]
+                require_feature::multiloop(
+                    self.features,
+                    "multiloop feature required for label instruction",
+                    pos,
+                )?;
                 self.expect_frame(visitor, FrameKind::LegacyTry, "delegate")?;
                 visitor.visit_delegate(self.read_var_u32()?)
             }
@@ -1354,7 +1378,7 @@ impl<'a> BinaryReader<'a> {
         visitor: &mut T,
     ) -> Result<<T as VisitOperator<'a>>::Output>
     where
-        T: VisitOperator<'a>,
+        T: VisitOperator<'a> + FrameStack,
     {
         let code = self.read_var_u32()?;
         Ok(match code {
@@ -1424,6 +1448,34 @@ impl<'a> BinaryReader<'a> {
             0x15 => visitor.visit_i64_mul_wide_s(),
             0x16 => visitor.visit_i64_mul_wide_u(),
 
+            0x17 => {
+                #[cfg(feature = "features")]
+                require_feature::multiloop(
+                    self.features,
+                    "multiloop feature required for multiloop instruction",
+                    pos,
+                )?;
+                let count = self.read_var_u32()?;
+                if count == 0 || count as usize > MAX_WASM_MULTILOOP_BODIES {
+                    bail!(pos, "invalid multiloop body count");
+                }
+                if count as usize > self.remaining_buffer().len() {
+                    bail!(pos, "multiloop body types exceed remaining bytes");
+                }
+                let mut blocktys = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    blocktys.push(self.read_block_type()?);
+                }
+                visitor.visit_multi_loop(blocktys.into_boxed_slice())
+            }
+
+            0x18 => {
+                if !matches!(visitor.current_frame(), Some(FrameKind::MultiLoop { remaining, .. }) if remaining > 0)
+                {
+                    bail!(pos, "label outside multiloop or too many labels");
+                }
+                visitor.visit_label()
+            }
             _ => bail!(pos, "unknown 0xfc subopcode: 0x{code:x}"),
         })
     }

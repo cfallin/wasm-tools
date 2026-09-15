@@ -463,6 +463,10 @@ pub enum Instruction<'a> {
     Nop,
     Block(BlockType),
     Loop(BlockType),
+    /// A multi-loop entry header. Follow with one `Label` per body and one `End`.
+    MultiLoop(Cow<'a, [BlockType]>),
+    /// Start the next body of a multiloop.
+    Label,
     If(BlockType),
     Else,
     End,
@@ -1347,6 +1351,8 @@ impl Encode for Instruction<'_> {
             Instruction::Nop => sink.nop(),
             Instruction::Block(bt) => sink.block(bt),
             Instruction::Loop(bt) => sink.loop_(bt),
+            Instruction::MultiLoop(ref body_types) => sink.multi_loop(body_types),
+            Instruction::Label => sink.label(),
             Instruction::If(bt) => sink.if_(bt),
             Instruction::Else => sink.else_(),
             Instruction::Try(bt) => sink.try_(bt),

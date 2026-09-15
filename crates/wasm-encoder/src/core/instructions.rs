@@ -46,6 +46,30 @@ impl<'a> InstructionSink<'a> {
         self
     }
 
+    /// Encode a multi-loop entry header. Each body starts with
+    /// [`Self::label`], and [`Self::end`] closes the multiloop.
+    pub fn multi_loop(&mut self, body_types: &[BlockType]) -> &mut Self {
+        assert!(!body_types.is_empty(), "multiloop needs at least one body");
+        assert!(
+            body_types.len() <= u32::MAX as usize,
+            "too many multiloop bodies"
+        );
+        self.sink.push(0xfc);
+        0x17u32.encode(self.sink);
+        (body_types.len() as u32).encode(self.sink);
+        for ty in body_types {
+            ty.encode(self.sink);
+        }
+        self
+    }
+
+    /// Encode a multiloop body-entry label.
+    pub fn label(&mut self) -> &mut Self {
+        self.sink.push(0xfc);
+        0x18u32.encode(self.sink);
+        self
+    }
+
     /// Encode [`Instruction::If`].
     pub fn if_(&mut self, bt: BlockType) -> &mut Self {
         self.sink.push(0x04);

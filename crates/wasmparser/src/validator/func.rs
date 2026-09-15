@@ -98,6 +98,11 @@ impl<T: WasmModuleResources> ModuleArity for FuncValidator<T> {
     fn label_block(&self, depth: u32) -> Option<(crate::BlockType, crate::FrameKind)> {
         self.validator.jump(depth)
     }
+
+    fn current_block(&self) -> Option<(crate::BlockType, crate::FrameKind)> {
+        let frame = self.validator.get_frame(0)?;
+        Some((frame.block_type, frame.kind))
+    }
 }
 
 /// External handle to the internal allocations used during function validation.

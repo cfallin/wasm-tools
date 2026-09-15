@@ -797,6 +797,10 @@ macro_rules! _for_each_operator_group {
                 I64MulWideS => visit_i64_mul_wide_s (arity 2 -> 2)
                 I64MulWideU => visit_i64_mul_wide_u (arity 2 -> 2)
             }
+            @multiloop {
+                MultiLoop { blocktys: Box<[$crate::BlockType]> } => visit_multi_loop (arity custom)
+                Label => visit_label (arity custom)
+            }
         }
     };
 }

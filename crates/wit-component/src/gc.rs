@@ -969,6 +969,11 @@ macro_rules! define_visit {
     (mark_live $self:ident $arg:ident dst_mem) => {$self.memory($arg);};
     (mark_live $self:ident $arg:ident memarg) => {$self.memory($arg.memory);};
     (mark_live $self:ident $arg:ident blockty) => {$self.blockty($arg);};
+    (mark_live $self:ident $arg:ident blocktys) => {
+        for ty in $arg.iter().copied() {
+            $self.blockty(ty);
+        }
+    };
     (mark_live $self:ident $arg:ident ty) => {$self.valty($arg)};
     (mark_live $self:ident $arg:ident tys) => {$self.valtys(&$arg)};
     (mark_live $self:ident $arg:ident hty) => {$self.heapty($arg)};

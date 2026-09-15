@@ -1721,6 +1721,12 @@ pub mod utils {
             (map $arg:ident array_data_index) => (reencoder.data_index($arg)?);
             (map $arg:ident array_elem_index) => (reencoder.element_index($arg)?);
             (map $arg:ident blockty) => (reencoder.block_type($arg)?);
+            (map $arg:ident blocktys) => (
+                $arg.into_vec()
+                    .into_iter()
+                    .map(|ty| reencoder.block_type(ty))
+                    .collect::<Result<Vec<_>, _>>()?
+            );
             (map $arg:ident relative_depth) => ($arg);
             (map $arg:ident targets) => ((
                 $arg
@@ -1759,6 +1765,7 @@ pub mod utils {
             // wasm-encoder.
             (build $op:ident) => (Instruction::$op);
             (build BrTable $arg:ident) => (Instruction::BrTable($arg.0, $arg.1));
+            (build MultiLoop $arg:ident) => (Instruction::MultiLoop(Cow::Owned($arg)));
             (build TypedSelectMulti $arg:ident) => (Instruction::TypedSelectMulti(Cow::from($arg)));
             (build I32Const $arg:ident) => (Instruction::I32Const($arg));
             (build I64Const $arg:ident) => (Instruction::I64Const($arg));

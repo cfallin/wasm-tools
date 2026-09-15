@@ -45,6 +45,17 @@ pub trait ModuleArity {
     /// BlockType and FrameKind of label with given index
     fn label_block(&self, depth: u32) -> Option<(BlockType, FrameKind)>;
 
+    /// The innermost active control frame, which may differ from label zero.
+    ///
+    /// For most control constructs, label zero identifies the active
+    /// frame. In a `multiloop`, however, label zero always targets
+    /// body 0, even while validating body 1. An `end` in body 1 must
+    /// use body 1's result signature, so it queries this method
+    /// instead of `label_block(0)`.
+    fn current_block(&self) -> Option<(BlockType, FrameKind)> {
+        self.label_block(0)
+    }
+
     /// Computes arity of given SubType
     fn sub_type_arity(&self, t: &SubType) -> Option<(u32, u32)> {
         match &t.composite_type.inner {
@@ -106,6 +117,10 @@ fn visit_loop(module: &dyn ModuleArity, block: BlockType) -> Option<(u32, u32)> 
     visit_block(module, block)
 }
 
+fn visit_multi_loop(module: &dyn ModuleArity, blocktys: Box<[BlockType]>) -> Option<(u32, u32)> {
+    visit_block(module, *blocktys.first()?)
+}
+
 fn visit_if(module: &dyn ModuleArity, block: BlockType) -> Option<(u32, u32)> {
     let (params, results) = visit_block(module, block)?;
     Some((params + 1, results))
@@ -117,8 +132,23 @@ fn visit_else(module: &dyn ModuleArity) -> Option<(u32, u32)> {
     Some((results, params))
 }
 
+fn visit_label(module: &dyn ModuleArity) -> Option<(u32, u32)> {
+    let (ty, kind) = module.current_block()?;
+    if matches!(
+        kind,
+        FrameKind::MultiLoop {
+            awaiting_label: true,
+            ..
+        }
+    ) {
+        return Some((0, 0));
+    }
+    let (_, results) = module.block_type_arity(ty)?;
+    Some((results, results))
+}
+
 fn visit_end(module: &dyn ModuleArity) -> Option<(u32, u32)> {
-    let (ty, _kind) = module.label_block(0)?;
+    let (ty, _kind) = module.current_block()?;
     let (_params, results) = module.block_type_arity(ty)?;
     Some((results, results))
 }

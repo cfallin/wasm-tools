@@ -14,6 +14,98 @@ fn no_oom() {
 }
 
 #[test]
+fn multiloop_round_trip() {
+    let source = r#"(module (func (result i32)
+            multiloop
+            label (result i32)
+            i32.const 7
+            label (param i32) (result i32)
+            end))"#;
+    let first = wat::parse_str(source).unwrap();
+    let printed = wasmprinter::print_bytes(&first).unwrap();
+    let second = wat::parse_str(&printed).unwrap();
+    assert_eq!(first, second, "{printed}");
+    let mut config = wasmprinter::Config::new();
+    config.fold_instructions(true);
+    let mut folded = String::new();
+    config
+        .print(&first, &mut wasmprinter::PrintFmtWrite(&mut folded))
+        .unwrap();
+    let folded_bytes = wat::parse_str(&folded).unwrap();
+    assert_eq!(first, folded_bytes, "{folded}");
+    assert!(folded.contains("(multiloop"), "{folded}");
+    assert!(folded.contains("(label"), "{folded}");
+
+    let branched = wat::parse_str(
+        r#"(module (func
+            multiloop
+            label
+            br 1
+            label
+            br 0
+            end))"#,
+    )
+    .unwrap();
+    let mut named_config = wasmprinter::Config::new();
+    named_config.name_unnamed(true);
+    let mut named = String::new();
+    named_config
+        .print(&branched, &mut wasmprinter::PrintFmtWrite(&mut named))
+        .unwrap();
+    wat::parse_str(&named).unwrap();
+    assert!(named.contains("br 1"), "{named}");
+    assert!(named.contains("br 0"), "{named}");
+}
+
+#[test]
+fn nested_multiloop_printer_modes_preserve_code() {
+    let bytes = wat::parse_str(
+        r#"(module (func
+            block $exit
+              multiloop
+                label
+                  multiloop
+                    label
+                      br 2
+                    label
+                      br 3
+                  end
+                label
+                  block $inner
+                    br $exit
+                  end
+                  br 0
+              end
+            end))"#,
+    )
+    .unwrap();
+    fn bodies(bytes: &[u8]) -> Vec<Vec<u8>> {
+        wasmparser::Parser::new(0)
+            .parse_all(bytes)
+            .filter_map(|payload| match payload.unwrap() {
+                wasmparser::Payload::CodeSectionEntry(body) => {
+                    let range = body.range();
+                    Some(bytes[range.start as usize..range.end as usize].to_vec())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    for fold in [false, true] {
+        for names in [false, true] {
+            let mut config = wasmprinter::Config::new();
+            config.fold_instructions(fold).name_unnamed(names);
+            let mut text = String::new();
+            config
+                .print(&bytes, &mut wasmprinter::PrintFmtWrite(&mut text))
+                .unwrap();
+            let reparsed = wat::parse_str(&text).unwrap();
+            assert_eq!(bodies(&bytes), bodies(&reparsed), "{text}");
+        }
+    }
+}
+
+#[test]
 fn offsets_and_lines_smoke_test() {
     const MODULE: &str = r#"
         (;@0     ;) (module

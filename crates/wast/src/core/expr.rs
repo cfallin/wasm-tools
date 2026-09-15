@@ -50,6 +50,7 @@ impl<'a> Parse<'a> for Expression<'a> {
     fn parse(parser: Parser<'a>) -> Result<Self> {
         let mut exprs = ExpressionParser::new(parser);
         exprs.parse(parser)?;
+        exprs.collect_multiloop_types(parser)?;
         Ok(Expression {
             instrs: exprs.raw_instrs.into(),
             branch_hints: exprs.branch_hints.into(),
@@ -160,6 +161,8 @@ enum Level<'a> {
     /// which don't correspond to terminating instructions, we're just in a
     /// nested block.
     IfArm,
+    LabelArm,
+    MultiLoop,
 
     /// This means we are finishing the parsing of a branch hint annotation.
     BranchHint,
@@ -204,6 +207,12 @@ impl<'a> ExpressionParser<'a> {
         // `stack`), then we also keep parsing to generate error messages if
         // there's no input left.
         while !parser.is_empty() || !self.stack.is_empty() {
+            if matches!(self.stack.last(), Some(Level::MultiLoop))
+                && !parser.peek::<RParen>()?
+                && !(parser.peek::<LParen>()? && parser.peek2::<multiloop_kw::label>()?)
+            {
+                return Err(parser.error("expected a (label ...) body in multiloop"));
+            }
             // As a small ease-of-life adjustment here, if we're parsing inside
             // of an `if block then we require that all sub-components are
             // s-expressions surrounded by `(` and `)`, so verify that here.
@@ -257,6 +266,14 @@ impl<'a> ExpressionParser<'a> {
                         // push an `end` instruction whenever the `)` token is
                         // seen. The head instruction is pushed immediately, so
                         // the hint is recorded now.
+                        i @ Instruction::Label(_) => {
+                            self.push_instr_with_hint(i, span, hint);
+                            self.stack.push(Level::LabelArm);
+                        }
+                        i @ Instruction::MultiLoop(_) => {
+                            self.push_instr_with_hint(i, span, hint);
+                            self.stack.push(Level::MultiLoop);
+                        }
                         i @ Instruction::Block(_)
                         | i @ Instruction::Loop(_)
                         | i @ Instruction::TryTable(_) => {
@@ -297,7 +314,8 @@ impl<'a> ExpressionParser<'a> {
                         Level::EndWith(i, s, hint) => {
                             self.push_instr_with_hint(i, s.unwrap_or(span), hint)
                         }
-                        Level::IfArm => {}
+                        Level::IfArm | Level::LabelArm => {}
+                        Level::MultiLoop => self.push_instr(Instruction::End(None), span),
                         Level::BranchHint => {}
 
                         // If an `if` statement hasn't parsed the clause or `then`
@@ -461,6 +479,45 @@ impl<'a> ExpressionParser<'a> {
         Ok(())
     }
 
+    // Text attaches signatures to each label; gather them before resolution
+    // so binary encoding can predeclare every forward target in the header.
+    fn collect_multiloop_types(&mut self, parser: Parser<'a>) -> Result<()> {
+        let mut regions: Vec<Option<(usize, Vec<BlockType<'a>>)>> = Vec::new();
+        for index in 0..self.raw_instrs.len() {
+            if let Some(Some((_, types))) = regions.last() {
+                if types.is_empty() && !matches!(self.raw_instrs[index], Instruction::Label(_)) {
+                    return Err(parser.error("multiloop must begin with label"));
+                }
+            }
+            match &self.raw_instrs[index] {
+                Instruction::MultiLoop(_) => regions.push(Some((index, Vec::new()))),
+                Instruction::Label(label) => {
+                    let Some(Some((_, types))) = regions.last_mut() else {
+                        return Err(parser.error("label must be directly inside multiloop"));
+                    };
+                    types.push(label.ty.clone());
+                }
+                Instruction::Block(_) | Instruction::Loop(_) | Instruction::If(_)
+                | Instruction::Try(_) | Instruction::TryTable(_) => regions.push(None),
+                Instruction::End(_) => {
+                    if let Some(Some((header, types))) = regions.pop() {
+                        if types.is_empty() {
+                            return Err(parser.error("multiloop needs at least one label"));
+                        }
+                        if let Instruction::MultiLoop(loop_) = &mut self.raw_instrs[header] {
+                            loop_.body_types = types;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if regions.iter().any(Option::is_some) {
+            return Err(parser.error("unclosed multiloop"));
+        }
+        Ok(())
+    }
+
     fn hint_placement_error(parser: Parser<'a>) -> crate::Error {
         parser.error("@metadata.code.branch_hint annotation: must precede an instruction")
     }
@@ -587,6 +644,8 @@ macro_rules! instructions {
 instructions! {
     pub enum Instruction<'a> {
         Block(Box<BlockType<'a>>) : [0x02] : "block",
+        MultiLoop(Box<MultiLoop<'a>>) : [0xfc, 0x17] : "multiloop",
+        Label(Box<Label<'a>>) : [0xfc, 0x18] : "label",
         If(Box<BlockType<'a>>) : [0x04] : "if",
         Else(Option<Id<'a>>) : [0x05] : "else",
         Loop(Box<BlockType<'a>>) : [0x03] : "loop",
@@ -1329,6 +1388,45 @@ pub struct BlockType<'a> {
     pub label: Option<Id<'a>>,
     pub label_name: Option<NameAnnotation<'a>>,
     pub ty: TypeUse<'a, FunctionType<'a>>,
+}
+
+/// A multi-loop entry header.
+#[derive(Debug, Clone)]
+pub struct MultiLoop<'a> {
+    /// Types of the bodies, in branch-label order.
+    pub body_types: Vec<BlockType<'a>>,
+}
+
+impl<'a> Parse<'a> for MultiLoop<'a> {
+    fn parse(_parser: Parser<'a>) -> Result<Self> {
+        Ok(Self { body_types: Vec::new() })
+    }
+}
+
+/// A multiloop body with its text signature.
+#[derive(Debug, Clone)]
+pub struct Label<'a> {
+    /// Signature of this body, encoded in the multiloop header.
+    pub ty: BlockType<'a>,
+}
+
+impl<'a> Parse<'a> for Label<'a> {
+    fn parse(parser: Parser<'a>) -> Result<Self> {
+        let ty = BlockType {
+            label: None,
+            label_name: None,
+            ty: parser.parse::<TypeUse<'a, FunctionTypeNoNames<'a>>>()?.into(),
+        };
+        Ok(Self { ty })
+    }
+}
+
+mod multiloop_kw {
+    crate::custom_keyword!(label);
+}
+
+impl Encode for Label<'_> {
+    fn encode(&self, _bytes: &mut Vec<u8>) {}
 }
 
 impl<'a> Parse<'a> for BlockType<'a> {

@@ -1,5 +1,6 @@
 use super::{Config, ParameterNames, Print, PrintTermcolor, Printer, State};
 use anyhow::{Result, anyhow, bail};
+use std::collections::HashSet;
 use termcolor::{Ansi, NoColor};
 use wasmparser::VisitSimdOperator;
 use wasmparser::{
@@ -13,6 +14,8 @@ pub struct OperatorState {
     nesting_start: u32,
     label: u32,
     label_indices: Vec<u32>,
+    multiloop_labels: HashSet<u32>,
+    multiloops: Vec<(u32, Box<[BlockType]>, usize)>,
     sep: OperatorSeparator,
 }
 
@@ -23,6 +26,8 @@ impl OperatorState {
             nesting_start: printer.nesting,
             label: 0,
             label_indices: Vec::new(),
+            multiloop_labels: HashSet::new(),
+            multiloops: Vec::new(),
             sep,
         }
     }
@@ -56,6 +61,8 @@ struct Block {
     /// A branch hint annotation applying to the `if` instruction that opened
     /// this block, carried until the block is turned into a `FoldedInstruction`.
     hint: Option<String>,
+    body_types: Option<Box<[BlockType]>>,
+    is_label: bool,
 }
 
 pub struct PrintOperatorFolded<'printer, 'state, 'a, 'b> {
@@ -196,7 +203,7 @@ impl<'printer, 'state, 'a, 'b> PrintOperator<'printer, 'state, 'a, 'b> {
     }
 
     fn cur_depth(&self) -> u32 {
-        self.printer.nesting - self.operator_state.nesting_start
+        self.operator_state.label_indices.len() as u32
     }
 
     fn tag_index(&mut self, index: u32) -> Result<()> {
@@ -214,6 +221,11 @@ impl<'printer, 'state, 'a, 'b> PrintOperator<'printer, 'state, 'a, 'b> {
             // names don't account for the function name so offset by one more
             // here.
             Some(i) => {
+                let target_label = i
+                    .checked_sub(1)
+                    .and_then(|idx| self.operator_state.label_indices.get(idx as usize).copied());
+                let is_multiloop_label = target_label
+                    .is_some_and(|label| self.operator_state.multiloop_labels.contains(&label));
                 let name = i
                     .checked_sub(1)
                     .and_then(|idx| self.operator_state.label_indices.get(idx as usize).copied())
@@ -254,7 +266,11 @@ impl<'printer, 'state, 'a, 'b> PrintOperator<'printer, 'state, 'a, 'b> {
                     // Note that synthesized label names don't handle the
                     // function itself, so i==0, branching to a function label,
                     // is not supported and otherwise labels are offset by 1.
-                    None if !name_conflict && self.printer.config.name_unnamed && i > 0 => {
+                    None if !name_conflict
+                        && self.printer.config.name_unnamed
+                        && i > 0
+                        && !is_multiloop_label =>
+                    {
                         self.result().start_name()?;
                         write!(self.result(), "$#label{}", i - 1)?;
                         self.result().reset_color()?;
@@ -528,6 +544,7 @@ macro_rules! define_visit {
     //
     // The catch-all for "before an op" is "print an newline"
     (before_op $self:ident Loop) => ($self.block_start()?;);
+    (before_op $self:ident MultiLoop) => ($self.block_start()?;);
     (before_op $self:ident Block) => ($self.block_start()?;);
     (before_op $self:ident If) => ($self.block_start()?;);
     (before_op $self:ident Try) => ($self.block_start()?;);
@@ -536,12 +553,48 @@ macro_rules! define_visit {
     (before_op $self:ident CatchAll) => ($self.block_mid()?;);
     (before_op $self:ident Delegate) => ($self.block_end()?;);
     (before_op $self:ident Else) => ($self.block_mid()?;);
-    (before_op $self:ident End) => ($self.block_end()?;);
+    (before_op $self:ident Label) => ({
+        let first = $self.operator_state.multiloops.last().unwrap().2 == 0;
+        if first { $self.separator()?; } else { $self.block_mid()?; }
+    });
+    (before_op $self:ident End) => ({
+        if $self.operator_state.multiloops.last().is_some_and(|(depth, _, _)| $self.printer.nesting == *depth + 1) {
+            $self.printer.nesting -= 1;
+        }
+        $self.block_end()?;
+    });
     (before_op $self:ident $op:ident) => ($self.separator()?;);
 
     // After some opcodes the label stack is popped.
     // (after_op $self:ident Delegate) => ($self.label_indices.pop(););
-    (after_op $self:ident End) => ($self.operator_state.label_indices.pop(););
+    (after_op $self:ident Label) => ({
+        let region = $self.operator_state.multiloops.last_mut().unwrap();
+        let ty = region.1[region.2];
+        region.2 += 1;
+        let first = region.2 == 1;
+        match ty {
+            BlockType::Empty => {}
+            BlockType::Type(t) => {
+                $self.push_str(" ")?;
+                $self.printer.start_group("result ")?;
+                $self.printer.print_valtype($self.state, t)?;
+                $self.printer.end_group()?;
+            }
+            BlockType::FuncType(index) => {
+                $self.push_str(" ")?;
+                $self.printer.print_core_functype_idx($self.state, index, ParameterNames::None)?;
+            }
+        }
+        if first { $self.printer.nesting += 1; }
+    });
+    (after_op $self:ident End) => ({
+        if $self.operator_state.multiloops.last().is_some_and(|(depth, _, _)| $self.printer.nesting + 1 == *depth) {
+            let (_, types, _) = $self.operator_state.multiloops.pop().unwrap();
+            for _ in types.iter() { $self.operator_state.label_indices.pop(); }
+        } else {
+            $self.operator_state.label_indices.pop();
+        }
+    });
     (after_op $self:ident $op:ident) => ();
 
     // How to print the payload of an instruction. There are a number of
@@ -776,6 +829,17 @@ macro_rules! define_visit {
     (payload $self:ident RefGetDesc $hty:ident) => (
         $self.struct_type_index($hty)?;
     );
+    (payload $self:ident MultiLoop $types:ident) => ({
+        $self.operator_state.label_indices.pop();
+        let start = $self.operator_state.label;
+        let count = $types.len() as u32;
+        $self.operator_state.multiloop_labels.extend(start..start + count);
+        for index in (start..start + count).rev() {
+            $self.operator_state.label_indices.push(index);
+        }
+        $self.operator_state.label += count;
+        $self.operator_state.multiloops.push(($self.printer.nesting, $types, 0));
+    });
     (payload $self:ident RefCastDescEqNonNull $hty:ident) => (
         $self.push_str(" ")?;
         let rty = RefType::new(false, $hty)
@@ -797,6 +861,8 @@ macro_rules! define_visit {
     (name If) => ("if");
     (name Else) => ("else");
     (name Loop) => ("loop");
+    (name MultiLoop) => ("multiloop");
+    (name Label) => ("label");
     (name End) => ("end");
     (name Unreachable) => ("unreachable");
     (name Nop) => ("nop");
@@ -1553,6 +1619,39 @@ impl OpPrinter for PrintOperatorFolded<'_, '_, '_, '_> {
         .expect("invalid UTF-8");
 
         match operator {
+            Operator::MultiLoop { blocktys } => {
+                let last = *blocktys.last().unwrap();
+                self.push_block(
+                    last,
+                    FrameKind::MultiLoop {
+                        remaining: blocktys.len() as u32,
+                        awaiting_label: true,
+                    },
+                    inst,
+                )?;
+                self.control.last_mut().unwrap().body_types = Some(blocktys);
+                Ok(())
+            }
+            Operator::Label => {
+                if self.control.last().is_some_and(|b| b.is_label) {
+                    let ty = self.control.last().unwrap().ty;
+                    let (_, results) = self.block_type_arity(ty).unwrap();
+                    self.handle_end(results)?;
+                }
+                let parent = self.control.last_mut().unwrap();
+                let FrameKind::MultiLoop { remaining, .. } = parent.kind else {
+                    bail!("label outside multiloop")
+                };
+                let types = parent.body_types.as_ref().unwrap();
+                let ty = types[types.len() - remaining as usize];
+                parent.kind = FrameKind::MultiLoop {
+                    remaining: remaining - 1,
+                    awaiting_label: false,
+                };
+                self.push_block(ty, FrameKind::Block, inst)?;
+                self.control.last_mut().unwrap().is_label = true;
+                Ok(())
+            }
             Operator::Loop { blockty } => self.push_block(blockty, FrameKind::Loop, inst),
             Operator::Block { blockty } => self.push_block(blockty, FrameKind::Block, inst),
             Operator::TryTable { try_table } => {
@@ -1560,7 +1659,14 @@ impl OpPrinter for PrintOperatorFolded<'_, '_, '_, '_> {
             }
             Operator::If { blockty } => self.push_if(blockty, inst),
             Operator::Else => self.handle_else(),
-            Operator::End => self.handle_end(results),
+            Operator::End => {
+                if self.control.last().is_some_and(|b| b.is_label) {
+                    self.handle_end(results)?;
+                    self.handle_end(results)
+                } else {
+                    self.handle_end(results)
+                }
+            }
 
             Operator::Try { .. }
             | Operator::Catch { .. }
@@ -1630,18 +1736,42 @@ impl ModuleArity for PrintOperatorFolded<'_, '_, '_, '_> {
     }
 
     fn control_stack_height(&self) -> u32 {
-        self.control.len() as u32
+        self.control
+            .iter()
+            .map(|b| {
+                if b.is_label {
+                    0
+                } else {
+                    b.body_types.as_ref().map_or(1, |t| t.len() as u32)
+                }
+            })
+            .sum()
+    }
+
+    fn current_block(&self) -> Option<(BlockType, FrameKind)> {
+        let b = self.control.last()?;
+        Some((b.ty, b.kind))
     }
 
     fn label_block(&self, depth: u32) -> Option<(BlockType, FrameKind)> {
-        let cur_depth = self.printer.nesting - self.operator_state.nesting_start;
-        if self.control.len() != cur_depth as usize + 1 {
-            return None;
+        let mut depth = depth as usize;
+        for b in self.control.iter().rev() {
+            if b.is_label {
+                continue;
+            }
+            if let Some(types) = &b.body_types {
+                if let Some(ty) = types.get(depth) {
+                    return Some((*ty, FrameKind::Loop));
+                }
+                depth -= types.len();
+            } else {
+                if depth == 0 {
+                    return Some((b.ty, b.kind));
+                }
+                depth -= 1;
+            }
         }
-        match (self.control.len() - 1).checked_sub(depth as usize) {
-            Some(i) => Some((self.control[i].ty, self.control[i].kind)),
-            None => None,
-        }
+        None
     }
 }
 
@@ -1676,6 +1806,8 @@ impl<'printer, 'state, 'a, 'b> PrintOperatorFolded<'printer, 'state, 'a, 'b> {
                 consequent: None,
                 offset: self.operator_state.op_offset,
                 hint: None,
+                body_types: None,
+                is_label: false,
             }),
             _ => bail!("invalid func_idx"),
         }
@@ -1694,6 +1826,8 @@ impl<'printer, 'state, 'a, 'b> PrintOperatorFolded<'printer, 'state, 'a, 'b> {
             consequent: None,
             offset: 0,
             hint: None,
+            body_types: None,
+            is_label: false,
         });
     }
 
@@ -1803,6 +1937,8 @@ impl<'printer, 'state, 'a, 'b> PrintOperatorFolded<'printer, 'state, 'a, 'b> {
             consequent: None,
             offset: self.operator_state.op_offset,
             hint: None,
+            body_types: None,
+            is_label: false,
         });
         Ok(())
     }
@@ -1827,6 +1963,8 @@ impl<'printer, 'state, 'a, 'b> PrintOperatorFolded<'printer, 'state, 'a, 'b> {
             consequent: None,
             offset: self.operator_state.op_offset,
             hint: self.branch_hint.take(),
+            body_types: None,
+            is_label: false,
         });
         Ok(())
     }
@@ -1852,6 +1990,8 @@ impl<'printer, 'state, 'a, 'b> PrintOperatorFolded<'printer, 'state, 'a, 'b> {
                 consequent: Some((folded, offset)),
                 offset: self.operator_state.op_offset,
                 hint,
+                body_types: None,
+                is_label: false,
             }),
             _ => bail!("no enclosing if block"),
         }
@@ -1868,7 +2008,11 @@ impl<'printer, 'state, 'a, 'b> PrintOperatorFolded<'printer, 'state, 'a, 'b> {
         let frame = self.control.pop();
         let inst = match frame {
             Some(Block {
-                kind: FrameKind::Block | FrameKind::Loop | FrameKind::TryTable,
+                kind:
+                    FrameKind::Block
+                    | FrameKind::Loop
+                    | FrameKind::TryTable
+                    | FrameKind::MultiLoop { .. },
                 plain,
                 folded,
                 offset,

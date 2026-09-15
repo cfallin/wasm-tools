@@ -349,6 +349,7 @@ struct ExprBlock<'a> {
     label: Option<Id<'a>>,
     // Whether this block pushed a new scope for resolving locals
     pushed_scope: bool,
+    label_count: usize,
 }
 
 struct ExprResolver<'a, 'b> {
@@ -494,8 +495,22 @@ impl<'a, 'b> ExprResolver<'a, 'b> {
                 self.blocks.push(ExprBlock {
                     label: bt.label,
                     pushed_scope: false,
+                    label_count: 1,
                 });
                 self.resolve_block_type(bt)?;
+            }
+            MultiLoop(loop_) => {
+                for bt in &mut loop_.body_types {
+                    self.resolve_block_type(bt)?;
+                }
+                self.blocks.push(ExprBlock {
+                    label: None,
+                    pushed_scope: false,
+                    label_count: loop_.body_types.len(),
+                });
+            }
+            Label(label) => {
+                self.resolve_block_type(&mut label.ty)?;
             }
             TryTable(try_table) => {
                 self.resolve_block_type(&mut try_table.block)?;
@@ -508,6 +523,7 @@ impl<'a, 'b> ExprResolver<'a, 'b> {
                 self.blocks.push(ExprBlock {
                     label: try_table.block.label,
                     pushed_scope: false,
+                    label_count: 1,
                 });
             }
 
@@ -739,7 +755,11 @@ impl<'a, 'b> ExprResolver<'a, 'b> {
             .blocks
             .iter()
             .rev()
-            .enumerate()
+            .scan(0, |depth, b| {
+                let i = *depth;
+                *depth += b.label_count;
+                Some((i, b))
+            })
             .filter_map(|(i, b)| b.label.map(|l| (i, l)))
             .find(|(_, l)| *l == id);
         match idx {

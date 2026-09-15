@@ -217,7 +217,7 @@ pub(super) struct Locals {
 //
 // This structure corresponds to `ctrl_frame` as specified at in the validation
 // appendix of the wasm spec
-#[derive(Debug, Copy, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
     /// Indicator for what kind of instruction pushed this frame.
     pub kind: FrameKind,
@@ -230,6 +230,12 @@ pub struct Frame {
     pub unreachable: bool,
     /// The number of initializations in the stack at the time of its creation
     pub init_height: usize,
+    /// All entry signatures for a multiloop; absent for ordinary frames.
+    pub body_types: Option<Box<[BlockType]>>,
+    /// Body currently being validated, in textual order.
+    pub active_body: usize,
+    /// Cumulative branch-label height up to and including this frame.
+    pub control_stack_height: usize,
 }
 
 struct OperatorValidatorTemp<'validator, 'resources, T> {
@@ -399,7 +405,10 @@ impl OperatorValidator {
             block_type: BlockType::FuncType(ty),
             height: 0,
             unreachable: false,
+            body_types: None,
+            active_body: 0,
             init_height: 0,
+            control_stack_height: 1,
         });
 
         // Retrieve the function's type via index (`ty`); the `offset` is
@@ -443,7 +452,10 @@ impl OperatorValidator {
             block_type: BlockType::Type(ty),
             height: 0,
             unreachable: false,
+            body_types: None,
+            active_body: 0,
             init_height: 0,
+            control_stack_height: 1,
         });
         ret
     }
@@ -488,9 +500,11 @@ impl OperatorValidator {
         })
     }
 
-    /// Returns the number of frames on the control flow stack.
+    /// Returns the branch-label height of the control flow stack.
     pub fn control_stack_height(&self) -> usize {
-        self.control.len()
+        self.control
+            .last()
+            .map_or(0, |frame| frame.control_stack_height)
     }
 
     /// Validates a relative jump to the `depth` specified.
@@ -499,9 +513,25 @@ impl OperatorValidator {
     /// as the kind of block if the jump is valid. Otherwise returns an error.
     pub(crate) fn jump(&self, depth: u32) -> Option<(BlockType, FrameKind)> {
         assert!(!self.control.is_empty());
-        let i = (self.control.len() - 1).checked_sub(depth as usize)?;
-        let frame = &self.control[i];
-        Some((frame.block_type, frame.kind))
+        let mut depth = depth as usize;
+        for frame in self.control.iter().rev() {
+            match frame.kind {
+                FrameKind::MultiLoop { .. } => {
+                    let body_types = frame.body_types.as_ref().unwrap();
+                    if let Some(ty) = body_types.get(depth) {
+                        return Some((*ty, FrameKind::Loop));
+                    }
+                    depth -= body_types.len();
+                }
+                kind => {
+                    if depth == 0 {
+                        return Some((frame.block_type, kind));
+                    }
+                    depth -= 1;
+                }
+            }
+        }
+        None
     }
 
     pub fn get_frame(&self, depth: usize) -> Option<&Frame> {
@@ -624,7 +654,7 @@ impl OperatorValidator {
                     self.local_inits.pop_ctrl(frame.init_height);
                 }
                 Some(frame) => {
-                    self.control.push(*frame);
+                    self.control.push(frame.clone());
                 }
             }
         }
@@ -1061,12 +1091,20 @@ where
         // operand stack.
         let height = self.operands.len();
         let init_height = self.local_inits.height();
+        let control_stack_height = self.inner.control_stack_height()
+            + match kind {
+                FrameKind::MultiLoop { remaining, .. } => remaining as usize,
+                _ => 1,
+            };
         self.control.push(Frame {
             kind,
             block_type: ty,
             height,
             unreachable: false,
             init_height,
+            body_types: None,
+            active_body: 0,
+            control_stack_height,
         });
         self.transaction.map(|log| log.push_ctrl());
     }
@@ -1100,7 +1138,8 @@ where
         // And then we can remove it and reset_locals.
         let frame = self.control.pop().unwrap();
         let _inits = self.local_inits.pop_ctrl(frame.init_height);
-        self.transaction.map(|log| log.pop_ctrl(frame, _inits));
+        self.transaction
+            .map(|log| log.pop_ctrl(frame.clone(), _inits));
 
         Ok(frame)
     }
@@ -2042,6 +2081,7 @@ macro_rules! validate_proposal {
     (desc legacy_exceptions) => ("legacy exceptions");
     (desc stack_switching) => ("stack switching");
     (desc wide_arithmetic) => ("wide arithmetic");
+    (desc multiloop) => ("multiloop");
     (desc custom_descriptors) => ("custom descriptors operations");
 }
 
@@ -2114,6 +2154,39 @@ where
             self.pop_operand(Some(ty))?;
         }
         self.push_ctrl(FrameKind::Loop, ty)?;
+        Ok(())
+    }
+    fn visit_multi_loop(&mut self, blocktys: Box<[BlockType]>) -> Self::Output {
+        if blocktys.is_empty() || blocktys.len() > crate::limits::MAX_WASM_MULTILOOP_BODIES {
+            bail!(self.offset, "invalid multiloop body count");
+        }
+        let mut blocktys = blocktys.into_vec();
+        for ty in &mut blocktys {
+            self.check_block_type(ty)?;
+        }
+        for pair in blocktys.windows(2) {
+            let results = self.results(pair[0])?.collect::<Vec<_>>();
+            let params = self.params(pair[1])?.collect::<Vec<_>>();
+            if results != params {
+                bail!(
+                    self.offset,
+                    "type mismatch: multiloop fallthrough types differ"
+                );
+            }
+        }
+        for ty in self.params(blocktys[0])?.rev() {
+            self.pop_operand(Some(ty))?;
+        }
+        let remaining = blocktys.len() as u32;
+        let first = blocktys[0];
+        self.push_ctrl(
+            FrameKind::MultiLoop {
+                remaining,
+                awaiting_label: true,
+            },
+            first,
+        )?;
+        self.inner.control.last_mut().unwrap().body_types = Some(blocktys.into_boxed_slice());
         Ok(())
     }
     fn visit_if(&mut self, mut ty: BlockType) -> Self::Output {
@@ -2225,7 +2298,50 @@ where
         self.unreachable()?;
         Ok(())
     }
+    fn visit_label(&mut self) -> Self::Output {
+        let kind = self.control.last().unwrap().kind;
+        let FrameKind::MultiLoop {
+            remaining,
+            awaiting_label,
+        } = kind
+        else {
+            bail!(self.offset, "label outside multiloop");
+        };
+        if remaining == 0 {
+            bail!(self.offset, "too many multiloop labels");
+        }
+        let mut frame = if awaiting_label {
+            let frame = self.inner.control.pop().unwrap();
+            self.transaction
+                .map(|log| log.pop_ctrl(frame.clone(), Vec::new()));
+            frame
+        } else {
+            self.pop_ctrl()?
+        };
+        if !awaiting_label {
+            frame.active_body += 1;
+        }
+        frame.block_type = frame.body_types.as_ref().unwrap()[frame.active_body];
+        frame.kind = FrameKind::MultiLoop {
+            remaining: remaining - 1,
+            awaiting_label: false,
+        };
+        frame.unreachable = false;
+        let next = frame.block_type;
+        self.inner.control.push(frame);
+        self.transaction.map(|log| log.push_ctrl());
+        if !awaiting_label {
+            for ty in self.params(next)? {
+                self.push_operand(ty)?;
+            }
+        }
+        Ok(())
+    }
     fn visit_end(&mut self) -> Self::Output {
+        if matches!(self.control.last().unwrap().kind, FrameKind::MultiLoop { remaining, .. } if remaining != 0)
+        {
+            bail!(self.offset, "multiloop has missing labels");
+        }
         let mut frame = self.pop_ctrl()?;
 
         // Note that this `if` isn't included in the appendix;
@@ -4819,11 +4935,16 @@ where
     }
 
     fn control_stack_height(&self) -> u32 {
-        self.0.control.len() as u32
+        self.0.inner.control_stack_height() as u32
     }
 
     fn label_block(&self, depth: u32) -> Option<(BlockType, FrameKind)> {
         self.0.jump(depth).ok()
+    }
+
+    fn current_block(&self) -> Option<(BlockType, FrameKind)> {
+        let frame = self.0.control.last()?;
+        Some((frame.block_type, frame.kind))
     }
 }
 

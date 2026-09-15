@@ -877,6 +877,15 @@ impl Encode for BlockType<'_> {
     }
 }
 
+impl Encode for MultiLoop<'_> {
+    fn encode(&self, e: &mut Vec<u8>) {
+        (self.body_types.len() as u32).encode(e);
+        for ty in &self.body_types {
+            ty.encode(e);
+        }
+    }
+}
+
 impl Encode for LaneArg {
     fn encode(&self, e: &mut Vec<u8>) {
         self.lane.encode(e);
@@ -1168,6 +1177,9 @@ fn find_names<'a>(
 
                     for i in expression.instrs.iter() {
                         match i {
+                            Instruction::MultiLoop(loop_) => {
+                                label_idx += loop_.body_types.len() as u32;
+                            }
                             Instruction::If(block)
                             | Instruction::Block(block)
                             | Instruction::Loop(block)

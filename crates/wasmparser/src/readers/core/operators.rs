@@ -42,6 +42,13 @@ pub enum FrameKind {
     Else,
     /// A Wasm `loop` control block.
     Loop,
+    /// A `multiloop` control region.
+    MultiLoop {
+        /// Number of body labels not yet encountered.
+        remaining: u32,
+        /// Whether the header must be followed by the first label.
+        awaiting_label: bool,
+    },
     /// A Wasm `try` control block.
     ///
     /// # Note
@@ -1018,6 +1025,14 @@ macro_rules! define_visit_operator_stack_adapter {
 	    $self.visitor.visit_loop( $($rest)* )
     }};
 
+    (@visit $self:ident visit_multi_loop $types:ident,) => {{
+        $self.stack.push(FrameKind::MultiLoop {
+            remaining: $types.len() as u32,
+            awaiting_label: true,
+        });
+        $self.visitor.visit_multi_loop($types)
+    }};
+
     (@visit $self:ident visit_if $($rest:tt)*) => {{
 	    $self.stack.push(FrameKind::If);
 	    $self.visitor.visit_if( $($rest)* )
@@ -1056,9 +1071,19 @@ macro_rules! define_visit_operator_stack_adapter {
 	    $self.visitor.visit_delegate( $($rest)* )
     }};
 
+    (@visit $self:ident visit_label $($rest:tt)*) => {{
+        if let Some(FrameKind::MultiLoop { remaining, .. }) = $self.stack.pop() {
+            $self.stack.push(FrameKind::MultiLoop {
+                remaining: remaining - 1,
+                awaiting_label: false,
+            });
+        }
+        $self.visitor.visit_label()
+    }};
+
     (@visit $self:ident visit_end $($rest:tt)*) => {{
-	    $self.stack.pop();
-	    $self.visitor.visit_end( $($rest)* )
+        $self.stack.pop();
+        $self.visitor.visit_end()
     }};
 
     (@visit $self:ident $visit:ident $($rest:tt)*) => {

@@ -139,48 +139,43 @@ impl<'a> Expander<'a> {
 
     fn expand_instr(&mut self, instr: &mut Instruction<'a>) {
         match instr {
+            Instruction::MultiLoop(loop_) => {
+                for bt in &mut loop_.body_types {
+                    self.expand_block_type(bt);
+                }
+            }
+            Instruction::Label(label) => self.expand_block_type(&mut label.ty),
             Instruction::Block(bt)
             | Instruction::If(bt)
             | Instruction::Loop(bt)
             | Instruction::Try(bt)
             | Instruction::TryTable(TryTable { block: bt, .. }) => {
-                // No expansion necessary, a type reference is already here.
-                // We'll verify that it's the same as the inline type, if any,
-                // later.
-                if bt.ty.index.is_some() {
-                    return;
-                }
-
-                match &bt.ty.inline {
-                    // Only actually expand `TypeUse` with an index which appends a
-                    // type if it looks like we need one. This way if the
-                    // multi-value proposal isn't enabled and/or used we won't
-                    // encode it.
-                    Some(inline) => {
-                        if inline.params.len() == 0 && inline.results.len() <= 1 {
-                            return;
-                        }
-                    }
-
-                    // If we didn't have either an index or an inline type
-                    // listed then assume our block has no inputs/outputs, so
-                    // fill in the inline type here.
-                    //
-                    // Do not fall through to expanding the `TypeUse` because
-                    // this doesn't force an empty function type to go into the
-                    // type section.
-                    None => {
-                        bt.ty.inline = Some(FunctionType::default());
-                        return;
-                    }
-                }
-                self.expand_type_use(&mut bt.ty);
+                self.expand_block_type(bt);
             }
             Instruction::CallIndirect(c) | Instruction::ReturnCallIndirect(c) => {
                 self.expand_type_use(&mut c.ty);
             }
             _ => {}
         }
+    }
+
+    fn expand_block_type(&mut self, bt: &mut BlockType<'a>) {
+        // No expansion necessary, a type reference is already here. We'll
+        // verify that it matches the inline type, if any, later.
+        if bt.ty.index.is_some() {
+            return;
+        }
+
+        match &bt.ty.inline {
+            // Only add an index when the type cannot be encoded inline.
+            Some(inline) if inline.params.is_empty() && inline.results.len() <= 1 => return,
+            Some(_) => {}
+            None => {
+                bt.ty.inline = Some(FunctionType::default());
+                return;
+            }
+        }
+        self.expand_type_use(&mut bt.ty);
     }
 
     fn expand_type_use<T>(&mut self, item: &mut TypeUse<'a, T>) -> Index<'a>
